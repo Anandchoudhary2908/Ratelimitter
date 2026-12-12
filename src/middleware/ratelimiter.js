@@ -1,68 +1,81 @@
 const valkey = require("../valkey");
-const { getclientidentifier } = require("../utils/identifier");
-const { limitdelay , sleep } = require("../utils/throttler");
+const { getClientIdentifier } = require("../utils/identifier");
+const { limitdelay, sleep } = require("../utils/throttler");
 const { fixedWindow } = require("../algorithms/fixedWindow");
 const { slidingWindowCounter } = require("../algorithms/slidingWindowCounter");
+const { tokenBucket } = require("../algorithms/tokenBucket");
 
 const algorithms = {
     fixed: fixedWindow,
     sliding: slidingWindowCounter,
+    token: tokenBucket,
 };
 
 const algorithmName = process.env.RATE_LIMIT_ALGORITHM || "fixed";
-const algorithm = algorithms[algorithmName];
-if (!algorithm) {
+const chosenAlgorithm = algorithms[algorithmName];
+if (!chosenAlgorithm) {
     throw new Error(
         `Unknown RATE_LIMIT_ALGORITHM "${algorithmName}". Use one of: ${Object.keys(algorithms).join(", ")}`
     );
 }
 
-const ratelimitter = async (req, res, next) => {
-    const windowsec = Number(process.env.RATE_LIMIT_WINDOW_SECONDS) || 60;
-    const maxrequests = Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 10;
+// What to do when Valkey is down:
+// "open"   = let requests through (the API stays up, but is unprotected)
+// "closed" = reject requests with 503 (the API stays protected, but is down)
+const failMode = process.env.RATE_LIMIT_FAIL_MODE || "open";
+if (failMode !== "open" && failMode !== "closed") {
+    throw new Error(`Unknown RATE_LIMIT_FAIL_MODE "${failMode}". Use "open" or "closed"`);
+}
 
-    const clientId = getclientidentifier(req);
-    const key = `ratelimit:${clientId}`;
+const ratelimitter = async (req, res, next) => {
+    const windowSeconds = Number(process.env.RATE_LIMIT_WINDOW_SECONDS) || 60;
+    const maxRequests = Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 10;
 
     try {
-        const result = await algorithm(valkey, key, maxrequests, windowsec);
-        const currenthits = result.used;
-        const ttl = result.resetSec;
+        const clientId = await getClientIdentifier(req, valkey);
+        const clientKey = `ratelimit:${clientId}`;
+        const limitResult = await chosenAlgorithm(valkey, clientKey, maxRequests, windowSeconds);
+        const delayMs = limitdelay(limitResult.used, maxRequests);
 
-        const delayms = limitdelay(currenthits, maxrequests);
         req.ratelimitter = {
-            key,
-            currenthits,
-            maxrequests,
-            remaining: result.remaining,
-            reset: ttl,
-            delayms,
+            algorithm: algorithmName,
+            key: clientKey,
+            used: limitResult.used,
+            maxRequests,
+            remaining: limitResult.remaining,
+            resetSeconds: limitResult.resetSeconds,
+            delayMs,
         };
 
-        res.setHeader("X-RateLimit-Limit", maxrequests);
-        res.setHeader("X-RateLimit-Remaining", req.ratelimitter.remaining);
-        res.setHeader("X-RateLimit-Reset", ttl);
+        res.setHeader("X-RateLimit-Limit", maxRequests);
+        res.setHeader("X-RateLimit-Remaining", limitResult.remaining);
+        res.setHeader("X-RateLimit-Reset", limitResult.resetSeconds);
 
-        if (delayms > 0) {
-            res.setHeader("X-RateLimit-Delay", `${delayms}ms`);
+        if (delayMs > 0) {
+            res.setHeader("X-RateLimit-Delay", `${delayMs}ms`);
         }
-        if (delayms > 0 && result.allowed) {
-            await sleep(delayms, req);
+        if (delayMs > 0 && limitResult.allowed) {
+            await sleep(delayMs, req);
         }
 
-        if (!result.allowed) {
-            const retryafter = ttl > 0 ? ttl : windowsec;
-            res.setHeader("Retry-After", retryafter);
+        if (!limitResult.allowed) {
+            const retryAfterSeconds = limitResult.resetSeconds;
+            res.setHeader("Retry-After", retryAfterSeconds);
 
             return res.status(429).json({
                 error: "Too Many Requests",
-                message: `limit reached. Please try again after ${retryafter} seconds.`
+                message: `limit reached. Please try again after ${retryAfterSeconds} seconds.`
             });
         }
         next();
     } catch (error) {
-        console.error("Rate Limitter Error", error);
-        // yha fail open condition if fail open rakhna hai toh nhi toh next remove kr dena hai.
+        console.error(`Rate Limitter Error (failing ${failMode}):`, error.message);
+        if (failMode === "closed") {
+            return res.status(503).json({
+                error: "Service Unavailable",
+                message: "Rate limiter is unavailable. Please try again shortly."
+            });
+        }
         next();
     }
 

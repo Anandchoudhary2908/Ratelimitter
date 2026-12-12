@@ -2,92 +2,105 @@
  * Sliding Window Counter rate limiting algorithm.
  *
  * Keeps the current window's count plus the previous window's count, and
- * estimates the last `windowSec` seconds as:
+ * estimates how many requests happened in the last `windowSeconds` seconds:
  *
- *     estimate = prev * (portion of previous window still overlapping) + curr
+ *     estimatedCount = previousWindowCount * previousWindowWeight + currentWindowCount
  *
- * State lives in one hash per client: { win, curr, prev }. Time comes from
- * Valkey's TIME command so every app server shares one clock.
+ * State lives in one hash per client:
+ *     { windowNumber, currentWindowCount, previousWindowCount }
+ * Time comes from Valkey's TIME command so every app server shares one clock.
  */
 
 const SCRIPT = `
-local key = KEYS[1]
-local limit = tonumber(ARGV[1])
+local hashKey = KEYS[1]
+local maxRequests = tonumber(ARGV[1])
 local windowMs = tonumber(ARGV[2])
 
-local t = redis.call('TIME')
-local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-local window = math.floor(nowMs / windowMs)
-local elapsedMs = nowMs - window * windowMs
+local valkeyTime = redis.call('TIME')
+local nowMs = tonumber(valkeyTime[1]) * 1000 + math.floor(tonumber(valkeyTime[2]) / 1000)
+local currentWindowNumber = math.floor(nowMs / windowMs)
+local msIntoCurrentWindow = nowMs - currentWindowNumber * windowMs
 
-local state = redis.call('HMGET', key, 'win', 'curr', 'prev')
-local storedWin = tonumber(state[1])
-local curr = tonumber(state[2]) or 0
-local prev = tonumber(state[3]) or 0
+local savedState = redis.call('HMGET', hashKey, 'windowNumber', 'currentWindowCount', 'previousWindowCount')
+local savedWindowNumber = tonumber(savedState[1])
+local currentWindowCount = tonumber(savedState[2]) or 0
+local previousWindowCount = tonumber(savedState[3]) or 0
 
-if storedWin == nil or storedWin < window - 1 then
-  prev = 0
-  curr = 0
-elseif storedWin == window - 1 then
-  prev = curr
-  curr = 0
+-- Roll the saved counts forward to the window we are in now
+if savedWindowNumber == nil or savedWindowNumber < currentWindowNumber - 1 then
+  previousWindowCount = 0
+  currentWindowCount = 0
+elseif savedWindowNumber == currentWindowNumber - 1 then
+  previousWindowCount = currentWindowCount
+  currentWindowCount = 0
 end
 
-local weight = (windowMs - elapsedMs) / windowMs
+local previousWindowWeight = (windowMs - msIntoCurrentWindow) / windowMs
+local estimatedCount = previousWindowCount * previousWindowWeight + currentWindowCount
+
 local allowed = 0
-if prev * weight + curr + 1 <= limit then
+if estimatedCount + 1 <= maxRequests then
   allowed = 1
-  curr = curr + 1
+  currentWindowCount = currentWindowCount + 1
 end
 
-redis.call('HSET', key, 'win', window, 'curr', curr, 'prev', prev)
-redis.call('PEXPIRE', key, windowMs * 2)
+redis.call('HSET', hashKey,
+  'windowNumber', currentWindowNumber,
+  'currentWindowCount', currentWindowCount,
+  'previousWindowCount', previousWindowCount)
+redis.call('PEXPIRE', hashKey, windowMs * 2)
 
-return { allowed, prev, curr, elapsedMs }
+return { allowed, previousWindowCount, currentWindowCount, msIntoCurrentWindow }
 `;
 
-const COMMAND_NAME = "rlSlidingWindow";
+const COMMAND_NAME = "rateLimitSlidingWindow";
 
 /**
  * How long until one more request would fit under the limit.
- * Case 1: the current window still has room, so wait for prev's weight to shrink.
+ * Case 1: the current window still has room, so wait for the previous
+ *         window's weight to shrink.
  * Case 2: the current window alone is full, so wait for it to become the
  *         previous window and shrink enough.
  */
-function msUntilAllowed(prev, curr, elapsedMs, limit, windowMs) {
-    if (curr + 1 <= limit) {
-        if (prev === 0) return 0;
-        const targetWeight = (limit - curr - 1) / prev;
-        const targetElapsed = windowMs * (1 - targetWeight);
-        return Math.max(0, targetElapsed - elapsedMs);
+function msUntilNextRequestAllowed(previousWindowCount, currentWindowCount, msIntoCurrentWindow, maxRequests, windowMs) {
+    const currentWindowHasRoom = currentWindowCount + 1 <= maxRequests;
+
+    if (currentWindowHasRoom) {
+        if (previousWindowCount === 0) return 0;
+        const weightNeeded = (maxRequests - currentWindowCount - 1) / previousWindowCount;
+        const msIntoWindowNeeded = windowMs * (1 - weightNeeded);
+        return Math.max(0, msIntoWindowNeeded - msIntoCurrentWindow);
     }
-    const targetWeight = (limit - 1) / curr;
-    return (windowMs - elapsedMs) + windowMs * (1 - targetWeight);
+
+    const msLeftInCurrentWindow = windowMs - msIntoCurrentWindow;
+    const weightNeeded = (maxRequests - 1) / currentWindowCount;
+    const msIntoNextWindowNeeded = windowMs * (1 - weightNeeded);
+    return msLeftInCurrentWindow + msIntoNextWindowNeeded;
 }
 
-async function slidingWindowCounter(client, key, limit, windowSec) {
-    if (typeof client[COMMAND_NAME] !== "function") {
-        client.defineCommand(COMMAND_NAME, { numberOfKeys: 1, lua: SCRIPT });
+async function slidingWindowCounter(valkeyClient, clientKey, maxRequests, windowSeconds) {
+    if (typeof valkeyClient[COMMAND_NAME] !== "function") {
+        valkeyClient.defineCommand(COMMAND_NAME, { numberOfKeys: 1, lua: SCRIPT });
     }
 
-    const windowMs = windowSec * 1000;
-    const [allowed, prev, curr, elapsedMs] = await client[COMMAND_NAME](
-        `sw:${key}`, limit, windowMs
-    );
+    const windowMs = windowSeconds * 1000;
+    const [allowed, previousWindowCount, currentWindowCount, msIntoCurrentWindow] =
+        await valkeyClient[COMMAND_NAME](`sw:${clientKey}`, maxRequests, windowMs);
 
-    const weight = (windowMs - elapsedMs) / windowMs;
-    const estimate = prev * weight + curr;
+    const isAllowed = allowed === 1;
+    const previousWindowWeight = (windowMs - msIntoCurrentWindow) / windowMs;
+    const estimatedCount = previousWindowCount * previousWindowWeight + currentWindowCount;
 
-    const waitMs = allowed === 1
-        ? windowMs - elapsedMs
-        : msUntilAllowed(prev, curr, elapsedMs, limit, windowMs);
+    const waitMs = isAllowed
+        ? windowMs - msIntoCurrentWindow
+        : msUntilNextRequestAllowed(previousWindowCount, currentWindowCount, msIntoCurrentWindow, maxRequests, windowMs);
 
     return {
-        allowed: allowed === 1,
-        used: Math.ceil(estimate),
-        remaining: Math.max(0, Math.floor(limit - estimate)),
-        resetSec: Math.max(1, Math.ceil(waitMs / 1000)),
+        allowed: isAllowed,
+        used: Math.ceil(estimatedCount),
+        remaining: Math.max(0, Math.floor(maxRequests - estimatedCount)),
+        resetSeconds: Math.max(1, Math.ceil(waitMs / 1000)),
     };
 }
 
-module.exports = { slidingWindowCounter, msUntilAllowed };
+module.exports = { slidingWindowCounter, msUntilNextRequestAllowed };

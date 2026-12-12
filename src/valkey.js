@@ -10,6 +10,14 @@ const valkey = new Redis({
         return delay;
     },
 
+    // If Valkey hangs (network problem, overloaded server), give up on a
+    // command after this many ms instead of making the request wait forever.
+    commandTimeout: Number(process.env.VALKEY_COMMAND_TIMEOUT_MS) || 500,
+
+    // While disconnected, fail commands right away instead of queueing them
+    // and retrying 20 times (which made every request wait about 6 seconds).
+    enableOfflineQueue: false,
+    maxRetriesPerRequest: 1,
 });
 
 valkey.on('connect', () => {
@@ -17,7 +25,7 @@ valkey.on('connect', () => {
 });
 
 valkey.on("error", (err) => {
-    console.error("valkey connection error", err);
+    console.error("valkey connection error", err.message);
 });
 
 module.exports = valkey;
